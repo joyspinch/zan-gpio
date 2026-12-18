@@ -1,0 +1,7 @@
+{
+  "gpio_core": {
+    "arc": true,
+    "out": "tests/conformance/gpio_core.out",
+    "src": "tests/conformance/gpio_core.zan"
+  }
+}
