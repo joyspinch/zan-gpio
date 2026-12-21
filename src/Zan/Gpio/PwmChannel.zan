@@ -1,15 +1,15 @@
 namespace Zan.Gpio;
 
-// 硬件 PWM 通道控制（频率、占空比与纳秒周期计算）。
+// 硬件 PWM 通道控制（直接绑定扁平 GpioController）。
 public class PwmChannel {
-    private IGpioController _controller;
+    private GpioController _controller;
     public int Chip;
     public int Channel;
     public int FrequencyHz;
     public double DutyCycle;
     public bool IsRunning;
 
-    public PwmChannel(IGpioController controller, int chip, int channel, int frequencyHz, double dutyCycle) {
+    public PwmChannel(GpioController controller, int chip, int channel, int frequencyHz, double dutyCycle) {
         this._controller = controller;
         this.Chip = chip;
         this.Channel = channel;

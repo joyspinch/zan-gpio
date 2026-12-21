@@ -1,12 +1,12 @@
 namespace Zan.Gpio;
 
-// SPI 总线从设备封装（全双工传输、只写、只读）。
+// SPI 总线从设备封装（直接绑定扁平 GpioController）。
 public class SpiDevice {
-    private IGpioController _controller;
+    private GpioController _controller;
     public int BusId;
     public int ChipSelect;
 
-    public SpiDevice(IGpioController controller, int busId, int chipSelect) {
+    public SpiDevice(GpioController controller, int busId, int chipSelect) {
         this._controller = controller;
         this.BusId = busId;
         this.ChipSelect = chipSelect;

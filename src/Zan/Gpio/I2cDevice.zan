@@ -1,12 +1,12 @@
 namespace Zan.Gpio;
 
-// I2C 从设备访问封装（支持原始读写与寄存器读写辅助方法）。
+// I2C 从设备访问封装（直接绑定扁平 GpioController，零虚调用开销）。
 public class I2cDevice {
-    private IGpioController _controller;
+    private GpioController _controller;
     public int BusId;
     public int DeviceAddress;
 
-    public I2cDevice(IGpioController controller, int busId, int deviceAddress) {
+    public I2cDevice(GpioController controller, int busId, int deviceAddress) {
         this._controller = controller;
         this.BusId = busId;
         this.DeviceAddress = deviceAddress;

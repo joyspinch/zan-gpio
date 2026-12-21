@@ -1,37 +1,152 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
 
 namespace Zan.Gpio;
 
-// 高层 GPIO/I2C/SPI/PWM 控制器门面（实现 IDisposable，释放时自动关闭所有已打开引脚）。
+// 跨平台 GPIO / I2C / SPI / PWM 控制器（单层扁平门面：直连 Linux gpiochip/sysfs/devfs 静态 FFI 符号缓存与 SPI_IOC_MESSAGE 真全双工，支持无硬件离线仿真）。
 public class GpioController : IDisposable {
-    private IGpioController _backend;
+    public const int MaxTransferBytes = 65536;
+
+#if LINUX && !ANDROID && !OHOS
+    private static bool sLoaded = false;
+    private static nint sFnOpen = (nint)0;
+    private static nint sFnIoctl = (nint)0;
+    private static nint sFnRead = (nint)0;
+    private static nint sFnWrite = (nint)0;
+    private static nint sFnClose = (nint)0;
+#endif
+
+    private readonly bool _simulated;
     private Dictionary<int, PinMode> _openPins;
     private List<int> _openPinList;
     private bool _disposed;
 
-    public GpioController() {
-        this._backend = new PlatformGpioController();
+    private Dictionary<int, PinValue> _simValues;
+    private Dictionary<string, byte> _simI2cRegisters;
+    private Dictionary<string, byte[]> _simSpiResponses;
+    private Dictionary<string, int> _simPwmFreqs;
+    private Dictionary<string, double> _simPwmDuties;
+    private Dictionary<string, bool> _simPwmRunning;
+    public List<byte[]> SpiWriteHistory;
+
+    public GpioController(bool simulated = false) {
+        this._simulated = simulated;
         this._openPins = new Dictionary<int, PinMode>();
         this._openPinList = new List<int>();
         this._disposed = false;
+        if (simulated) {
+            this._simValues = new Dictionary<int, PinValue>();
+            this._simI2cRegisters = new Dictionary<string, byte>();
+            this._simSpiResponses = new Dictionary<string, byte[]>();
+            this._simPwmFreqs = new Dictionary<string, int>();
+            this._simPwmDuties = new Dictionary<string, double>();
+            this._simPwmRunning = new Dictionary<string, bool>();
+            this.SpiWriteHistory = new List<byte[]>();
+        }
     }
 
-    public GpioController(IGpioController backend) {
-        this._backend = backend != null ? backend : new PlatformGpioController();
-        this._openPins = new Dictionary<int, PinMode>();
-        this._openPinList = new List<int>();
-        this._disposed = false;
+    public static GpioController CreateSimulated() {
+        return new GpioController(true);
     }
 
     public string ControllerName() {
-        return this._backend.ControllerName();
+        if (this._simulated) { return "Mock.Gpio"; }
+#if LINUX && !ANDROID && !OHOS
+        return GpioController.HasGpioChipDevice() ? "Linux.GpioChip+Devfs" : "Linux.Sysfs.Devfs";
+#elif MACOS
+        return "macOS.Gpio.Stub";
+#elif WINDOWS
+        return "Windows.Gpio.Stub";
+#else
+        return "Unsupported.Gpio";
+#endif
+    }
+
+    public static bool HasGpioChipDevice() {
+#if LINUX && !ANDROID && !OHOS
+        return File.Exists("/dev/gpiochip0");
+#else
+        return false;
+#endif
+    }
+
+    public static List<string> ListLinuxDevices() {
+        List<string> found = new List<string>();
+#if LINUX && !ANDROID && !OHOS
+        if (Directory.Exists("/dev")) {
+            List<string> files = Directory.GetFiles("/dev");
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string path = files[i];
+                if (path.Contains("gpiochip") || path.Contains("i2c-") || path.Contains("spidev")) {
+                    found.Add(path);
+                }
+            }
+        }
+#endif
+        return found;
+    }
+
+    public void InjectPinValue(int pinNumber, PinValue value) {
+        if (this._simulated) { this._simValues[pinNumber] = value; }
+    }
+
+    public void SetI2cRegister(int busId, int deviceAddress, byte reg, byte value) {
+        if (this._simulated) {
+            this._simI2cRegisters[GpioController.I2cKey(busId, deviceAddress, (int)reg)] = value;
+        }
+    }
+
+    public void SetSpiResponse(int busId, int chipSelect, byte[] response) {
+        if (this._simulated) {
+            this._simSpiResponses[busId.ToString() + ":" + chipSelect.ToString()] = response;
+        }
+    }
+
+    public int GetPwmFrequency(int chip, int channel) {
+        if (!this._simulated) { return 0; }
+        int f = 0;
+        return this._simPwmFreqs.TryGetValue(chip.ToString() + ":" + channel.ToString(), out f) ? f : 0;
+    }
+
+    public double GetPwmDutyCycle(int chip, int channel) {
+        if (!this._simulated) { return 0.0; }
+        double d = 0.0;
+        return this._simPwmDuties.TryGetValue(chip.ToString() + ":" + channel.ToString(), out d) ? d : 0.0;
+    }
+
+    public bool IsPwmRunning(int chip, int channel) {
+        if (!this._simulated) { return false; }
+        bool r = false;
+        return this._simPwmRunning.TryGetValue(chip.ToString() + ":" + channel.ToString(), out r) && r;
+    }
+
+    private static string I2cKey(int busId, int deviceAddress, int reg) {
+        return busId.ToString() + ":" + deviceAddress.ToString() + ":" + reg.ToString();
     }
 
     public bool OpenPin(int pinNumber, PinMode mode) {
-        if (this._disposed || !this._backend.OpenPin(pinNumber, mode)) {
-            return false;
+        if (this._disposed || pinNumber < 0) { return false; }
+        bool ok = false;
+        if (this._simulated) {
+            if (!this._simValues.ContainsKey(pinNumber)) {
+                this._simValues[pinNumber] = mode == PinMode.InputPullUp ? PinValue.High : PinValue.Low;
+            }
+            ok = true;
+        } else {
+#if LINUX && !ANDROID && !OHOS
+            string gpioDir = "/sys/class/gpio/gpio" + pinNumber.ToString();
+            if (!Directory.Exists(gpioDir)) {
+                if (!File.Exists("/sys/class/gpio/export")) { return false; }
+                File.WriteAllText("/sys/class/gpio/export", pinNumber.ToString());
+            }
+            ok = this.NativeSetPinMode(pinNumber, mode);
+#else
+            ok = false;
+#endif
         }
+        if (!ok) { return false; }
         if (!this._openPins.ContainsKey(pinNumber)) {
             this._openPinList.Add(pinNumber);
         }
@@ -39,8 +154,22 @@ public class GpioController : IDisposable {
         return true;
     }
 
+    private bool ClosePinCore(int pinNumber) {
+        if (pinNumber < 0) { return false; }
+        if (this._simulated) {
+            return this._openPins.ContainsKey(pinNumber);
+        }
+#if LINUX && !ANDROID && !OHOS
+        if (!File.Exists("/sys/class/gpio/unexport")) { return false; }
+        File.WriteAllText("/sys/class/gpio/unexport", pinNumber.ToString());
+        return true;
+#else
+        return false;
+#endif
+    }
+
     public bool ClosePin(int pinNumber) {
-        bool ok = this._backend.ClosePin(pinNumber);
+        bool ok = this.ClosePinCore(pinNumber);
         if (this._openPins.ContainsKey(pinNumber)) {
             this._openPins.Remove(pinNumber);
         }
@@ -55,42 +184,263 @@ public class GpioController : IDisposable {
         return this._openPins.Count;
     }
 
+    private bool NativeSetPinMode(int pinNumber, PinMode mode) {
+        if (pinNumber < 0) { return false; }
+#if LINUX && !ANDROID && !OHOS
+        string dirPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/direction";
+        if (!File.Exists(dirPath)) { return false; }
+        File.WriteAllText(dirPath, mode == PinMode.Output ? "out" : "in");
+        return true;
+#else
+        return false;
+#endif
+    }
+
     public bool SetPinMode(int pinNumber, PinMode mode) {
-        if (this._disposed || !this._backend.SetPinMode(pinNumber, mode)) {
-            return false;
-        }
+        if (this._disposed || pinNumber < 0) { return false; }
+        bool ok = this._simulated ? this._openPins.ContainsKey(pinNumber) : this.NativeSetPinMode(pinNumber, mode);
+        if (!ok) { return false; }
         this._openPins[pinNumber] = mode;
         return true;
     }
 
     public bool Write(int pinNumber, PinValue value) {
-        if (this._disposed) { return false; }
-        return this._backend.Write(pinNumber, value);
+        if (this._disposed || pinNumber < 0) { return false; }
+        if (this._simulated) {
+            if (!this._openPins.ContainsKey(pinNumber)) { return false; }
+            this._simValues[pinNumber] = value;
+            return true;
+        }
+#if LINUX && !ANDROID && !OHOS
+        string valPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/value";
+        if (!File.Exists(valPath)) { return false; }
+        File.WriteAllText(valPath, value == PinValue.High ? "1" : "0");
+        return true;
+#else
+        return false;
+#endif
     }
 
     public PinValue Read(int pinNumber) {
-        if (this._disposed) { return PinValue.Low; }
-        return this._backend.Read(pinNumber);
+        if (this._disposed || pinNumber < 0) { return PinValue.Low; }
+        if (this._simulated) {
+            PinValue v = PinValue.Low;
+            return this._simValues.TryGetValue(pinNumber, out v) ? v : PinValue.Low;
+        }
+#if LINUX && !ANDROID && !OHOS
+        string valPath = "/sys/class/gpio/gpio" + pinNumber.ToString() + "/value";
+        if (!File.Exists(valPath)) { return PinValue.Low; }
+        return File.ReadAllText(valPath).Trim() == "1" ? PinValue.High : PinValue.Low;
+#else
+        return PinValue.Low;
+#endif
     }
 
     public PinValue Toggle(int pinNumber) {
         if (this._disposed) { return PinValue.Low; }
-        PinValue cur = this._backend.Read(pinNumber);
+        PinValue cur = this.Read(pinNumber);
         PinValue next = cur == PinValue.High ? PinValue.Low : PinValue.High;
-        this._backend.Write(pinNumber, next);
+        this.Write(pinNumber, next);
         return next;
     }
 
+    public bool I2cWrite(int busId, int deviceAddress, byte[] data) {
+        if (busId < 0 || deviceAddress < 0 || deviceAddress > 127 || data == null || data.Length == 0 || data.Length > GpioController.MaxTransferBytes) {
+            return false;
+        }
+        if (this._simulated) {
+            if (data.Length >= 2) {
+                int baseReg = (int)data[0];
+                for (int i = 1; i < data.Length; i = i + 1) {
+                    this._simI2cRegisters[GpioController.I2cKey(busId, deviceAddress, (baseReg + i - 1) & 255)] = data[i];
+                }
+            }
+            return true;
+        }
+#if LINUX && !ANDROID && !OHOS
+        if (!GpioController.EnsureSymbols()) { return false; }
+        int fd = GpioController.OpenI2cDeviceFd(busId, deviceAddress);
+        if (fd < 0) { return false; }
+        nint buf = NativeMemory.Alloc(data.Length);
+        NativeMemory.Copy(buf, (nint)data, data.Length);
+        long written = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnWrite, fd, buf, (long)data.Length);
+        NativeMemory.Free(buf);
+        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        return written == (long)data.Length;
+#else
+        return false;
+#endif
+    }
+
+    public byte[] I2cRead(int busId, int deviceAddress, int length) {
+        if (busId < 0 || deviceAddress < 0 || deviceAddress > 127 || length <= 0 || length > GpioController.MaxTransferBytes) {
+            return new byte[0];
+        }
+        if (this._simulated) {
+            byte[] res = new byte[length];
+            for (int i = 0; i < length; i = i + 1) {
+                byte b = (byte)0;
+                this._simI2cRegisters.TryGetValue(GpioController.I2cKey(busId, deviceAddress, i & 255), out b);
+                res[i] = b;
+            }
+            return res;
+        }
+#if LINUX && !ANDROID && !OHOS
+        if (!GpioController.EnsureSymbols()) { return new byte[0]; }
+        int fd = GpioController.OpenI2cDeviceFd(busId, deviceAddress);
+        if (fd < 0) { return new byte[0]; }
+        nint buf = NativeMemory.Alloc(length);
+        long got = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnRead, fd, buf, (long)length);
+        byte[] result = got > 0 ? new byte[(int)got] : new byte[0];
+        if (got > 0) { NativeMemory.Copy((nint)result, buf, (int)got); }
+        NativeMemory.Free(buf);
+        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        return result;
+#else
+        return new byte[0];
+#endif
+    }
+
+    public byte[] I2cWriteRead(int busId, int deviceAddress, byte[] writeData, int readLength) {
+        if (readLength <= 0 || readLength > GpioController.MaxTransferBytes) { return new byte[0]; }
+        if (this._simulated) {
+            int startReg = (writeData != null && writeData.Length > 0) ? (int)writeData[0] : 0;
+            byte[] res = new byte[readLength];
+            for (int i = 0; i < readLength; i = i + 1) {
+                byte b = (byte)0;
+                this._simI2cRegisters.TryGetValue(GpioController.I2cKey(busId, deviceAddress, (startReg + i) & 255), out b);
+                res[i] = b;
+            }
+            return res;
+        }
+        if (!this.I2cWrite(busId, deviceAddress, writeData)) { return new byte[0]; }
+        return this.I2cRead(busId, deviceAddress, readLength);
+    }
+
+    public byte[] SpiTransfer(int busId, int chipSelect, byte[] writeBuffer) {
+        if (busId < 0 || chipSelect < 0 || writeBuffer == null || writeBuffer.Length == 0 || writeBuffer.Length > GpioController.MaxTransferBytes) {
+            return new byte[0];
+        }
+        if (this._simulated) {
+            byte[] copy = new byte[writeBuffer.Length];
+            NativeMemory.Copy((nint)copy, (nint)writeBuffer, writeBuffer.Length);
+            this.SpiWriteHistory.Add(copy);
+            string key = busId.ToString() + ":" + chipSelect.ToString();
+            byte[] configured = null;
+            if (this._simSpiResponses.TryGetValue(key, out configured) && configured != null) {
+                byte[] resp = new byte[writeBuffer.Length];
+                for (int i = 0; i < writeBuffer.Length; i = i + 1) {
+                    resp[i] = i < configured.Length ? configured[i] : (byte)0;
+                }
+                return resp;
+            }
+            return copy;
+        }
+#if LINUX && !ANDROID && !OHOS
+        if (!GpioController.EnsureSymbols()) { return new byte[0]; }
+        string devPath = "/dev/spidev" + busId.ToString() + "." + chipSelect.ToString();
+        nint pPath = Marshal.StringToHGlobalUtf8(devPath);
+        int fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
+        Marshal.FreeHGlobal(pPath);
+        if (fd < 0) { return new byte[0]; }
+
+        nint tx = NativeMemory.Alloc(writeBuffer.Length);
+        nint rx = NativeMemory.Alloc(writeBuffer.Length);
+        NativeMemory.Copy(tx, (nint)writeBuffer, writeBuffer.Length);
+        NativeMemory.Fill(rx, 0, writeBuffer.Length);
+
+        nint xfer = NativeMemory.Alloc(32);
+        NativeMemory.Fill(xfer, 0, 32);
+        Marshal.WriteIntPtr(xfer, tx);
+        Marshal.WriteIntPtr(xfer + 8, rx);
+        Marshal.WriteInt32(xfer + 16, writeBuffer.Length);
+        Marshal.WriteInt32(xfer + 20, 1000000);
+        Marshal.WriteByte(xfer + 26, (byte)8);
+
+        int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1075866368UL, xfer);
+        byte[] result = rc >= 0 ? new byte[writeBuffer.Length] : new byte[0];
+        if (rc >= 0) { NativeMemory.Copy((nint)result, rx, writeBuffer.Length); }
+
+        NativeMemory.Free(xfer);
+        NativeMemory.Free(rx);
+        NativeMemory.Free(tx);
+        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        return result;
+#else
+        return new byte[0];
+#endif
+    }
+
+    public bool PwmConfigure(int chip, int channel, int frequencyHz, double dutyCycle) {
+        if (chip < 0 || channel < 0 || frequencyHz <= 0 || (dutyCycle - dutyCycle) != 0.0) { return false; }
+        if (this._simulated) {
+            string key = chip.ToString() + ":" + channel.ToString();
+            this._simPwmFreqs[key] = frequencyHz;
+            this._simPwmDuties[key] = PwmChannel.ClampDuty(dutyCycle);
+            return true;
+        }
+#if LINUX && !ANDROID && !OHOS
+        double clamped = dutyCycle < 0.0 ? 0.0 : (dutyCycle > 1.0 ? 1.0 : dutyCycle);
+        long periodNs = 1000000000L / (long)frequencyHz;
+        long dutyNs = (long)((double)periodNs * clamped);
+        string chipDir = "/sys/class/pwm/pwmchip" + chip.ToString();
+        string pwmDir = chipDir + "/pwm" + channel.ToString();
+        if (!Directory.Exists(pwmDir)) {
+            string expPath = chipDir + "/export";
+            if (!File.Exists(expPath)) { return false; }
+            File.WriteAllText(expPath, channel.ToString());
+        }
+        if (!File.Exists(pwmDir + "/period") || !File.Exists(pwmDir + "/duty_cycle")) { return false; }
+        File.WriteAllText(pwmDir + "/period", periodNs.ToString());
+        File.WriteAllText(pwmDir + "/duty_cycle", dutyNs.ToString());
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool PwmStart(int chip, int channel) {
+        if (chip < 0 || channel < 0) { return false; }
+        if (this._simulated) {
+            this._simPwmRunning[chip.ToString() + ":" + channel.ToString()] = true;
+            return true;
+        }
+#if LINUX && !ANDROID && !OHOS
+        string enPath = "/sys/class/pwm/pwmchip" + chip.ToString() + "/pwm" + channel.ToString() + "/enable";
+        if (!File.Exists(enPath)) { return false; }
+        File.WriteAllText(enPath, "1");
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    public bool PwmStop(int chip, int channel) {
+        if (chip < 0 || channel < 0) { return false; }
+        if (this._simulated) {
+            this._simPwmRunning[chip.ToString() + ":" + channel.ToString()] = false;
+            return true;
+        }
+#if LINUX && !ANDROID && !OHOS
+        string enPath = "/sys/class/pwm/pwmchip" + chip.ToString() + "/pwm" + channel.ToString() + "/enable";
+        if (!File.Exists(enPath)) { return false; }
+        File.WriteAllText(enPath, "0");
+        return true;
+#else
+        return false;
+#endif
+    }
+
     public I2cDevice OpenI2cDevice(int busId, int deviceAddress) {
-        return new I2cDevice(this._backend, busId, deviceAddress);
+        return new I2cDevice(this, busId, deviceAddress);
     }
 
     public SpiDevice OpenSpiDevice(int busId, int chipSelect) {
-        return new SpiDevice(this._backend, busId, chipSelect);
+        return new SpiDevice(this, busId, chipSelect);
     }
 
     public PwmChannel OpenPwmChannel(int chip, int channel, int frequencyHz, double dutyCycle) {
-        return new PwmChannel(this._backend, chip, channel, frequencyHz, dutyCycle);
+        return new PwmChannel(this, chip, channel, frequencyHz, dutyCycle);
     }
 
     public void Dispose() {
@@ -99,10 +449,45 @@ public class GpioController : IDisposable {
         for (int i = 0; i < this._openPinList.Count; i = i + 1) {
             int pin = this._openPinList[i];
             if (this._openPins.ContainsKey(pin)) {
-                this._backend.ClosePin(pin);
+                this.ClosePinCore(pin);
             }
         }
         this._openPins.Clear();
         this._openPinList.Clear();
     }
+
+#if LINUX && !ANDROID && !OHOS
+    private static bool EnsureSymbols() {
+        if (GpioController.sLoaded) {
+            return GpioController.sFnOpen != (nint)0 && GpioController.sFnIoctl != (nint)0 &&
+                   GpioController.sFnRead != (nint)0 && GpioController.sFnWrite != (nint)0 &&
+                   GpioController.sFnClose != (nint)0;
+        }
+        GpioController.sLoaded = true;
+        nint libc = Interop.Load("libc.so.6");
+        if (libc == (nint)0) { return false; }
+        GpioController.sFnOpen = Interop.Symbol(libc, "open");
+        GpioController.sFnIoctl = Interop.Symbol(libc, "ioctl");
+        GpioController.sFnRead = Interop.Symbol(libc, "read");
+        GpioController.sFnWrite = Interop.Symbol(libc, "write");
+        GpioController.sFnClose = Interop.Symbol(libc, "close");
+        return GpioController.sFnOpen != (nint)0 && GpioController.sFnIoctl != (nint)0 &&
+               GpioController.sFnRead != (nint)0 && GpioController.sFnWrite != (nint)0 &&
+               GpioController.sFnClose != (nint)0;
+    }
+
+    private static int OpenI2cDeviceFd(int busId, int deviceAddress) {
+        string devPath = "/dev/i2c-" + busId.ToString();
+        nint pPath = Marshal.StringToHGlobalUtf8(devPath);
+        int fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
+        Marshal.FreeHGlobal(pPath);
+        if (fd < 0) { return -1; }
+        int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1795UL, (long)deviceAddress);
+        if (rc < 0) {
+            NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+            return -1;
+        }
+        return fd;
+    }
+#endif
 }
