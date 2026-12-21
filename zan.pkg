@@ -3,5 +3,5 @@ namespace_root = "Zan.Gpio"
 version = "0.1.0"
 description = "Cross-platform embedded GPIO, I2C, SPI, and PWM hardware control for Zan (Linux sysfs/devfs + mock testing)"
 author = "Zan Standard Library Team"
-license = "MIT"
+license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["File", "Native"]
