@@ -20,9 +20,7 @@ public class PwmChannel {
     }
 
     public static double ClampDuty(double duty) {
-        if (duty < 0.0) { return 0.0; }
-        if (duty > 1.0) { return 1.0; }
-        return duty;
+        return DetMath.Clamp(duty, 0.0, 1.0);
     }
 
     public long PeriodNanoseconds() {
