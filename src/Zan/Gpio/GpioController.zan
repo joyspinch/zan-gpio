@@ -261,12 +261,17 @@ public class GpioController : IDisposable {
         if (!GpioController.EnsureSymbols()) { return false; }
         int fd = GpioController.OpenI2cDeviceFd(busId, deviceAddress);
         if (fd < 0) { return false; }
-        nint buf = NativeMemory.Alloc(data.Length);
-        NativeMemory.Copy(buf, (nint)data, data.Length);
-        long written = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnWrite, fd, buf, (long)data.Length);
-        NativeMemory.Free(buf);
-        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
-        return written == (long)data.Length;
+        nint buf = (nint)0;
+        try {
+            buf = NativeMemory.Alloc(data.Length);
+            if (buf == (nint)0) { return false; }
+            NativeMemory.Copy(buf, (nint)data, data.Length);
+            long written = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnWrite, fd, buf, (long)data.Length);
+            return written == (long)data.Length;
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+            NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        }
 #else
         return false;
 #endif
@@ -289,13 +294,18 @@ public class GpioController : IDisposable {
         if (!GpioController.EnsureSymbols()) { return new byte[0]; }
         int fd = GpioController.OpenI2cDeviceFd(busId, deviceAddress);
         if (fd < 0) { return new byte[0]; }
-        nint buf = NativeMemory.Alloc(length);
-        long got = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnRead, fd, buf, (long)length);
-        byte[] result = got > 0 ? new byte[(int)got] : new byte[0];
-        if (got > 0) { NativeMemory.Copy((nint)result, buf, (int)got); }
-        NativeMemory.Free(buf);
-        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
-        return result;
+        nint buf = (nint)0;
+        try {
+            buf = NativeMemory.Alloc(length);
+            if (buf == (nint)0) { return new byte[0]; }
+            long got = NativeMemory.InvokeWithCC<long>("c", GpioController.sFnRead, fd, buf, (long)length);
+            byte[] result = got > 0 ? new byte[(int)got] : new byte[0];
+            if (got > 0) { NativeMemory.Copy((nint)result, buf, (int)got); }
+            return result;
+        } finally {
+            if (buf != (nint)0) { NativeMemory.Free(buf); }
+            NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        }
 #else
         return new byte[0];
 #endif
@@ -340,32 +350,43 @@ public class GpioController : IDisposable {
         if (!GpioController.EnsureSymbols()) { return new byte[0]; }
         string devPath = "/dev/spidev" + busId.ToString() + "." + chipSelect.ToString();
         nint pPath = Marshal.StringToHGlobalUtf8(devPath);
-        int fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
-        Marshal.FreeHGlobal(pPath);
+        if (pPath == (nint)0) { return new byte[0]; }
+        int fd = -1;
+        try {
+            fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
+        } finally {
+            Marshal.FreeHGlobal(pPath);
+        }
         if (fd < 0) { return new byte[0]; }
 
-        nint tx = NativeMemory.Alloc(writeBuffer.Length);
-        nint rx = NativeMemory.Alloc(writeBuffer.Length);
-        NativeMemory.Copy(tx, (nint)writeBuffer, writeBuffer.Length);
-        NativeMemory.Fill(rx, 0, writeBuffer.Length);
+        nint tx = (nint)0;
+        nint rx = (nint)0;
+        nint xfer = (nint)0;
+        try {
+            tx = NativeMemory.Alloc(writeBuffer.Length);
+            rx = NativeMemory.Alloc(writeBuffer.Length);
+            xfer = NativeMemory.Alloc(32);
+            if (tx == (nint)0 || rx == (nint)0 || xfer == (nint)0) { return new byte[0]; }
+            NativeMemory.Copy(tx, (nint)writeBuffer, writeBuffer.Length);
+            NativeMemory.Fill(rx, 0, writeBuffer.Length);
 
-        nint xfer = NativeMemory.Alloc(32);
-        NativeMemory.Fill(xfer, 0, 32);
-        Marshal.WriteIntPtr(xfer, tx);
-        Marshal.WriteIntPtr(xfer + 8, rx);
-        Marshal.WriteInt32(xfer + 16, writeBuffer.Length);
-        Marshal.WriteInt32(xfer + 20, 1000000);
-        Marshal.WriteByte(xfer + 26, (byte)8);
+            NativeMemory.Fill(xfer, 0, 32);
+            Marshal.WriteIntPtr(xfer, tx);
+            Marshal.WriteIntPtr(xfer + 8, rx);
+            Marshal.WriteInt32(xfer + 16, writeBuffer.Length);
+            Marshal.WriteInt32(xfer + 20, 1000000);
+            Marshal.WriteByte(xfer + 26, (byte)8);
 
-        int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1075866368UL, xfer);
-        byte[] result = rc >= 0 ? new byte[writeBuffer.Length] : new byte[0];
-        if (rc >= 0) { NativeMemory.Copy((nint)result, rx, writeBuffer.Length); }
-
-        NativeMemory.Free(xfer);
-        NativeMemory.Free(rx);
-        NativeMemory.Free(tx);
-        NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
-        return result;
+            int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1075866368UL, xfer);
+            byte[] result = rc >= 0 ? new byte[writeBuffer.Length] : new byte[0];
+            if (rc >= 0) { NativeMemory.Copy((nint)result, rx, writeBuffer.Length); }
+            return result;
+        } finally {
+            if (xfer != (nint)0) { NativeMemory.Free(xfer); }
+            if (rx != (nint)0) { NativeMemory.Free(rx); }
+            if (tx != (nint)0) { NativeMemory.Free(tx); }
+            NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+        }
 #else
         return new byte[0];
 #endif
@@ -479,15 +500,24 @@ public class GpioController : IDisposable {
     private static int OpenI2cDeviceFd(int busId, int deviceAddress) {
         string devPath = "/dev/i2c-" + busId.ToString();
         nint pPath = Marshal.StringToHGlobalUtf8(devPath);
-        int fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
-        Marshal.FreeHGlobal(pPath);
-        if (fd < 0) { return -1; }
-        int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1795UL, (long)deviceAddress);
-        if (rc < 0) {
-            NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
-            return -1;
+        if (pPath == (nint)0) { return -1; }
+        int fd = -1;
+        try {
+            fd = NativeMemory.InvokeVariadic<int>(GpioController.sFnOpen, 2, pPath, 2);
+        } finally {
+            Marshal.FreeHGlobal(pPath);
         }
-        return fd;
+        if (fd < 0) { return -1; }
+        bool ok = false;
+        try {
+            int rc = NativeMemory.InvokeVariadic<int>(GpioController.sFnIoctl, 2, fd, 1795UL, (long)deviceAddress);
+            ok = rc >= 0;
+            return ok ? fd : -1;
+        } finally {
+            if (!ok) {
+                NativeMemory.InvokeWithCC<int>("c", GpioController.sFnClose, fd);
+            }
+        }
     }
 #endif
 }
