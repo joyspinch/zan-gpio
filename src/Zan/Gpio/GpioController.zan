@@ -23,13 +23,13 @@ public class GpioController : IDisposable {
     private List<int> _openPinList;
     private bool _disposed;
 
-    private Dictionary<int, PinValue> _simValues;
-    private Dictionary<string, byte> _simI2cRegisters;
-    private Dictionary<string, byte[]> _simSpiResponses;
-    private Dictionary<string, int> _simPwmFreqs;
-    private Dictionary<string, double> _simPwmDuties;
-    private Dictionary<string, bool> _simPwmRunning;
-    public List<byte[]> SpiWriteHistory;
+    private Dictionary<int, PinValue> _simValues = new Dictionary<int, PinValue>();
+    private Dictionary<string, byte> _simI2cRegisters = new Dictionary<string, byte>();
+    private Dictionary<string, byte[]> _simSpiResponses = new Dictionary<string, byte[]>();
+    private Dictionary<string, int> _simPwmFreqs = new Dictionary<string, int>();
+    private Dictionary<string, double> _simPwmDuties = new Dictionary<string, double>();
+    private Dictionary<string, bool> _simPwmRunning = new Dictionary<string, bool>();
+    public List<byte[]> SpiWriteHistory = new List<byte[]>();
 
     public GpioController(bool simulated = false) {
         this._simulated = simulated;
@@ -336,7 +336,7 @@ public class GpioController : IDisposable {
             NativeMemory.Copy((nint)copy, (nint)writeBuffer, writeBuffer.Length);
             this.SpiWriteHistory.Add(copy);
             string key = busId.ToString() + ":" + chipSelect.ToString();
-            byte[] configured = null;
+            byte[] configured;
             if (this._simSpiResponses.TryGetValue(key, out configured) && configured != null) {
                 byte[] resp = new byte[writeBuffer.Length];
                 for (int i = 0; i < writeBuffer.Length; i = i + 1) {
